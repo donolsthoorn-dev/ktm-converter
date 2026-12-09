@@ -43,6 +43,9 @@
   var PROXY_RETRY_MS = 45000;
   var PROXY_DOWN_KEY = "mxg-proxy-retry";
   var catalogUrl = "";
+  var catalogLoading = false;
+  var CATALOG_CACHE_KEY = "mxg-catalog-v1";
+  var CATALOG_TTL_MS = 24 * 60 * 60 * 1000;
   var loggedIn = false;
   var ready = true;
   var dialogOpen = false;
@@ -112,7 +115,6 @@
         warmCollection(link);
       }, 80);
     });
-    loadCatalog();
     watchCollectionGrid();
     if (loggedIn) syncFromAccount();
   }
@@ -1600,11 +1602,12 @@
     if (!addButton) return;
     var full = state.vehicles.length >= MAX;
     addButton.disabled = full || !makeSelect.value || !modelSelect.value || !yearSelect.value;
-    formNote.textContent = full ? copy.limit : catalog.length ? "" : copy.catalogMissing;
+    formNote.textContent = full ? copy.limit : catalog.length || catalogLoading ? "" : copy.catalogMissing;
   }
 
   function openDialog() {
     if (!ready) return;
+    loadCatalog();
     dialogOpen = true;
     backdrop.hidden = false;
     document.body.classList.add("mxg-lock");
@@ -1660,7 +1663,33 @@
     closeDialog();
   }
 
+  function readCatalogCache() {
+    try {
+      var saved = JSON.parse(localStorage.getItem(CATALOG_CACHE_KEY) || "null");
+      if (!saved || !Array.isArray(saved.makes) || !saved.makes.length) return null;
+      if (Date.now() - Number(saved.at || 0) > CATALOG_TTL_MS) return null;
+      return saved.makes;
+    } catch (err) {
+      return null;
+    }
+  }
+
+  function writeCatalogCache(makes) {
+    try {
+      localStorage.setItem(CATALOG_CACHE_KEY, JSON.stringify({ at: Date.now(), makes: makes }));
+    } catch (err) {}
+  }
+
   function loadCatalog() {
+    if (catalog.length || catalogLoading) return;
+    var cached = readCatalogCache();
+    if (cached) {
+      catalog = cached;
+      fillMakes();
+      return;
+    }
+    catalogLoading = true;
+    updateAddButton();
     var url = catalogUrl || proxyPath + "/vehicles";
     fetch(url, { credentials: catalogUrl ? "omit" : "same-origin" })
       .then(function (response) {
@@ -1669,11 +1698,16 @@
       })
       .then(function (data) {
         catalog = data && Array.isArray(data.makes) ? data.makes : [];
+        if (catalog.length) writeCatalogCache(catalog);
         fillMakes();
       })
       .catch(function () {
         catalog = [];
         fillMakes();
+      })
+      .finally(function () {
+        catalogLoading = false;
+        updateAddButton();
       });
   }
 

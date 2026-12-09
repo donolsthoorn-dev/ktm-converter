@@ -27,8 +27,9 @@ def main() -> int:
     run([sys.executable, str(ROOT / "scripts" / "export_ktm_vehicle_catalog.py")])
     run([sys.executable, str(ROOT / "scripts" / "build_ktm_fitment_index.py")])
     run([sys.executable, str(ROOT / "scripts" / "build_ktm_fitment_compact.py")])
-    # De kiezer leest /apps/garage/vehicles op deze Vercel-deploy, niet het
-    # theme-asset vehicles.json. Dat asset gaat alleen mee bij shopify app deploy.
+    # De kiezer leest /apps/garage/vehicles. Die URL wordt herschreven naar het
+    # statische public/vehicles.json, zodat het geen Fast Origin Transfer kost.
+    # Het theme-asset gaat alleen mee bij shopify app deploy en is niet de bron.
     run([sys.executable, str(STAGE_SCRIPT)])
     stage = ROOT / "ktm" / "garage" / "host" / "stage"
     stage.joinpath(".vercel").mkdir(parents=True, exist_ok=True)

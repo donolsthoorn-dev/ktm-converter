@@ -190,4 +190,14 @@ def dispatch(path: str) -> Response:
         request.get_data(cache=True),
     )
     data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    return Response(data, status=status, mimetype="application/json")
+    response = Response(data, status=status, mimetype="application/json")
+    route = path.rstrip("/")
+    if status == 200 and request.method in {"GET", "HEAD"}:
+        if route == "proxy/vehicles":
+            response.headers["Cache-Control"] = "public, max-age=86400"
+        elif route == "proxy/collection":
+            response.headers["Cache-Control"] = "public, max-age=120"
+            response.headers["Vercel-CDN-Cache-Control"] = (
+                "public, s-maxage=600, stale-while-revalidate=86400"
+            )
+    return response

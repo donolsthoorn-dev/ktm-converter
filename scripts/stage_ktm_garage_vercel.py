@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 import sys
 from pathlib import Path
@@ -40,6 +41,14 @@ def main() -> None:
         ebike = STAGE / "motox" / "garage" / "extensions" / "motor-garage" / "assets"
         ebike.mkdir(parents=True)
         shutil.copy2(EBIKE, ebike / "ebike-models.json")
+    # Statisch, niet via de function: anders telt elk winkelbezoek als Fast Origin Transfer.
+    public = STAGE / "public"
+    public.mkdir()
+    catalog_data = json.loads(KTM_CATALOG.read_text(encoding="utf-8"))
+    (public / "vehicles.json").write_text(
+        json.dumps(catalog_data, ensure_ascii=False, separators=(",", ":")),
+        encoding="utf-8",
+    )
     data = STAGE / "data"
     data.mkdir()
     shutil.copy2(BIN, data / "fitment.bin")
