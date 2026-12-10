@@ -24,8 +24,26 @@ def test_only_active_without_featured_image_is_drafted():
     assert mod.should_set_draft("active", True) is False
     assert mod.should_set_draft("DRAFT", False) is False
     assert mod.should_set_draft("ARCHIVED", False) is False
+    assert mod.should_set_draft("ACTIVE", False, pos_article=True) is False
     assert mod.has_featured_image(None) is False
     assert mod.has_featured_image({"id": "gid://shopify/ProductImage/1"}) is True
+
+
+def test_pos_article_is_tag_or_pos_without_online_store():
+    mod = _load()
+    assert mod.is_pos_article(["EJIS-import"], []) is True
+    assert mod.is_pos_article(
+        [],
+        [{"isPublished": True, "publication": {"name": "Point of Sale"}}],
+    ) is True
+    assert mod.is_pos_article(
+        [],
+        [
+            {"isPublished": True, "publication": {"name": "Point of Sale"}},
+            {"isPublished": True, "publication": {"name": "Online Store"}},
+        ],
+    ) is False
+    assert mod.is_pos_article(["stock"], []) is False
 
 
 def test_parse_bulk_jsonl_links_skus(tmp_path: Path):
@@ -51,12 +69,31 @@ def test_parse_bulk_jsonl_links_skus(tmp_path: Path):
             "status": "ACTIVE",
             "featuredImage": {"id": "gid://shopify/ProductImage/3"},
         },
+        {
+            "id": "gid://shopify/Product/3",
+            "handle": "tech-7",
+            "title": "Tech 7",
+            "status": "ACTIVE",
+            "tags": ["EJIS-import"],
+            "featuredImage": None,
+        },
+        {
+            "id": "gid://shopify/ResourcePublication/8",
+            "isPublished": True,
+            "publication": {"name": "Point of Sale"},
+            "__parentId": "gid://shopify/Product/3",
+        },
     ]
     path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
     products = mod.parse_bulk_jsonl(path)
-    assert len(products) == 2
+    assert len(products) == 3
     assert products[0]["skus"] == ["8006904002"]
     assert products[0]["has_image"] is False
     assert products[1]["has_image"] is True
-    drafts = [p for p in products if mod.should_set_draft(p["status"], p["has_image"])]
+    assert products[2]["pos_article"] is True
+    drafts = [
+        p
+        for p in products
+        if mod.should_set_draft(p["status"], p["has_image"], p.get("pos_article"))
+    ]
     assert [p["handle"] for p in drafts] == ["8006904"]

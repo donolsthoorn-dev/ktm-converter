@@ -1,4 +1,5 @@
-# Motox: actieve producten zonder featured image op DRAFT zetten.
+# Motox: actieve webshop-producten zonder featured image op DRAFT zetten.
+# POS-artikelen (EJIS-import, of Point of Sale zonder Online Store) blijven actief.
 #
 # Secrets:
 #   SHOPIFY_MOTOX_ACCESS_TOKEN, SHOPIFY_MOTOX_SHOP_DOMAIN
