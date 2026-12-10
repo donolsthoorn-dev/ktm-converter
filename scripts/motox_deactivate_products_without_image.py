@@ -3,6 +3,8 @@
 Zet actieve Motox-producten zonder afbeelding op DRAFT.
 
 Alleen status ACTIVE en featuredImage leeg. DRAFT en ARCHIVED blijven staan.
+POS-artikelen blijven actief: tag EJIS-import, of wel op Point of Sale en niet
+op de Online Store. Die hebben vaak geen foto.
 Standaard dry-run. Met --apply wordt de status echt gezet.
 
 Voorbeelden:
@@ -44,8 +46,19 @@ _BULK_QUERY = """{
         handle
         title
         status
+        tags
         featuredImage {
           id
+        }
+        resourcePublications {
+          edges {
+            node {
+              isPublished
+              publication {
+                name
+              }
+            }
+          }
         }
         variants {
           edges {
@@ -97,8 +110,31 @@ def has_featured_image(featured: object) -> bool:
     return bool(featured.get("id"))
 
 
-def should_set_draft(status: str, has_image: bool) -> bool:
-    """Alleen live producten zonder featured image gaan naar DRAFT."""
+# Kassavoorraad. Die mag zonder foto actief blijven.
+POS_TAGS = {"ejis-import", "winkelvoorraad", "ktm-winkelvoorraad-pos"}
+
+
+def is_pos_article(tags: list | None, publications: list | None) -> bool:
+    """True als het artikel voor de kassa is en niet in de webshop staat."""
+    names = {str(tag).strip().lower() for tag in (tags or []) if str(tag).strip()}
+    if names & POS_TAGS:
+        return True
+    published = set()
+    for item in publications or []:
+        if not item or not item.get("isPublished"):
+            continue
+        name = str((item.get("publication") or {}).get("name") or "").strip().lower()
+        if name:
+            published.add(name)
+    on_pos = "point of sale" in published
+    on_online = "online store" in published
+    return on_pos and not on_online
+
+
+def should_set_draft(status: str, has_image: bool, pos_article: bool = False) -> bool:
+    """Alleen live webshop-producten zonder featured image gaan naar DRAFT."""
+    if pos_article:
+        return False
     return (status or "").strip().upper() == "ACTIVE" and not has_image
 
 
@@ -121,15 +157,28 @@ def parse_bulk_jsonl(path: Path) -> list[dict]:
                     "title": (obj.get("title") or "").strip(),
                     "status": (obj.get("status") or "").strip().upper(),
                     "has_image": has_featured_image(obj.get("featuredImage")),
+                    "tags": [str(tag) for tag in (obj.get("tags") or []) if str(tag).strip()],
+                    "publications": [],
                     "skus": [],
                 }
                 order.append(gid)
+                continue
+            if parent in products and isinstance(obj.get("publication"), dict):
+                products[parent]["publications"].append(
+                    {
+                        "isPublished": bool(obj.get("isPublished")),
+                        "publication": {"name": (obj.get("publication") or {}).get("name") or ""},
+                    }
+                )
                 continue
             if parent in products and "sku" in obj:
                 sku = (obj.get("sku") or "").strip()
                 if sku:
                     products[parent]["skus"].append(sku)
-    return [products[gid] for gid in order]
+    rows = [products[gid] for gid in order]
+    for row in rows:
+        row["pos_article"] = is_pos_article(row.get("tags"), row.get("publications"))
+    return rows
 
 
 def _download_bulk(sess, gql_url: str, token: str, dest: Path) -> None:
@@ -269,13 +318,23 @@ def main() -> int:
         _download_bulk(sess, gql_url, token, bulk_path)
         products = parse_bulk_jsonl(bulk_path)
 
-    candidates = [p for p in products if should_set_draft(p["status"], p["has_image"])]
+    candidates = [
+        p for p in products if should_set_draft(p["status"], p["has_image"], p.get("pos_article"))
+    ]
+    spared = [
+        p
+        for p in products
+        if p.get("pos_article")
+        and (p.get("status") or "").upper() == "ACTIVE"
+        and not p.get("has_image")
+    ]
     candidates.sort(key=lambda r: ((r.get("title") or "").lower(), r.get("product_id") or ""))
     _write_csv(candidates, args.output_csv)
 
     print(
         f"Gescand: {len(products)} producten; "
-        f"actief zonder afbeelding: {len(candidates)}.",
+        f"actief zonder afbeelding: {len(candidates)}; "
+        f"POS zonder foto, blijft actief: {len(spared)}.",
         flush=True,
     )
     print(f"CSV-rapport: {args.output_csv}", flush=True)
