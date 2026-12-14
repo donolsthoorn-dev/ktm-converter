@@ -257,35 +257,30 @@ def find_by_skus(sess, url, token, skus: list[str]) -> dict[str, dict]:
     return found
 
 
-def set_qty(sess, url, token, item_id: str, qty: int) -> None:
+def read_available(sess, url, token, item_id: str) -> int | None:
     body = gql(
         sess,
         url,
         token,
         """
-        mutation($input: InventorySetQuantitiesInput!) {
-          inventorySetQuantities(input: $input) { userErrors { message code } }
+        query($id: ID!) {
+          inventoryItem(id: $id) {
+            inventoryLevel(locationId: "gid://shopify/Location/87187358025") {
+              quantities(names: ["available"]) { quantity }
+            }
+          }
         }
         """,
-        {
-            "input": {
-                "name": "available",
-                "reason": "correction",
-                "referenceDocumentUri": "https://ktm-shop-nederland.myshopify.com/ejis-delta-variant",
-                "quantities": [
-                    {
-                        "inventoryItemId": item_id,
-                        "locationId": LOC,
-                        "quantity": qty,
-                        "changeFromQuantity": 0,
-                    }
-                ],
-            }
-        },
+        {"id": item_id},
     )
-    errors = user_errors(body, "inventorySetQuantities")
-    if not errors:
-        return
+    level = (((body.get("data") or {}).get("inventoryItem") or {}).get("inventoryLevel")) or {}
+    quantities = level.get("quantities") or []
+    if not quantities:
+        return None
+    return int(quantities[0]["quantity"])
+
+
+def set_qty(sess, url, token, item_id: str, qty: int, current: int | None = None) -> None:
     gql(
         sess,
         url,
@@ -297,34 +292,49 @@ def set_qty(sess, url, token, item_id: str, qty: int) -> None:
         """,
         {"item": item_id, "loc": LOC},
     )
-    body = gql(
-        sess,
-        url,
-        token,
-        """
-        mutation($input: InventorySetQuantitiesInput!) {
-          inventorySetQuantities(input: $input) { userErrors { message code } }
-        }
-        """,
-        {
-            "input": {
-                "name": "available",
-                "reason": "correction",
-                "referenceDocumentUri": "https://ktm-shop-nederland.myshopify.com/ejis-delta-variant",
-                "quantities": [
-                    {
-                        "inventoryItemId": item_id,
-                        "locationId": LOC,
-                        "quantity": qty,
-                        "changeFromQuantity": 0,
-                    }
-                ],
+    last_errors: list = []
+    for _attempt in range(6):
+        if current is None:
+            current = read_available(sess, url, token, item_id)
+        if current is None:
+            current = 0
+        if current == qty:
+            return
+        body = gql(
+            sess,
+            url,
+            token,
+            """
+            mutation($input: InventorySetQuantitiesInput!) {
+              inventorySetQuantities(input: $input) { userErrors { message code } }
             }
-        },
-    )
-    errors = user_errors(body, "inventorySetQuantities")
-    if errors:
-        raise RuntimeError("qty " + json.dumps(errors)[:250])
+            """,
+            {
+                "input": {
+                    "name": "available",
+                    "reason": "correction",
+                    "referenceDocumentUri": "https://ktm-shop-nederland.myshopify.com/ejis-delta-variant",
+                    "quantities": [
+                        {
+                            "inventoryItemId": item_id,
+                            "locationId": LOC,
+                            "quantity": qty,
+                            "changeFromQuantity": current,
+                        }
+                    ],
+                }
+            },
+        )
+        last_errors = user_errors(body, "inventorySetQuantities")
+        if not last_errors:
+            return
+        codes = {err.get("code") for err in last_errors}
+        if "CHANGE_FROM_QUANTITY_STALE" in codes:
+            current = read_available(sess, url, token, item_id)
+            time.sleep(0.4)
+            continue
+        break
+    raise RuntimeError("qty " + json.dumps(last_errors)[:250])
 
 
 def ensure_image(sess, url, token, product_id: str, has_image: bool) -> None:
@@ -639,7 +649,14 @@ def process_single(sess, url, token, job: dict, online_id: str | None) -> str:
         # Ongewijzigde singles: niets doen (plan).
         if current is not None and int(current) == target:
             return product_id
-        set_qty(sess, url, token, item_id, target)
+        set_qty(
+            sess,
+            url,
+            token,
+            item_id,
+            target,
+            int(current) if current is not None else None,
+        )
         ensure_image(sess, url, token, product_id, bool(product.get("featuredImage")))
         ensure_pos_only(
             sess,
