@@ -67,6 +67,7 @@
   var collectionPage = 1;
   var seenVehicleId = "";
   var filterKey = "";
+  var lastFilterPath = "";
   var filterInflight = false;
   var pendingGrid = null;
   var filterGen = 0;
@@ -92,6 +93,8 @@
     product = cfg.product || null;
     ready = !loggedIn;
     state = coerce(readCookie());
+    // Frisse pagina mag opnieuw proberen, ook na een eerdere 502 in deze tab.
+    clearProxyDown();
     build();
     render();
     alignStrip();
@@ -875,6 +878,15 @@
     watchCollectionGrid();
     var handle = collectionHandle();
     if (!handle || !document.getElementById("product-grid")) return;
+    // Nieuwe collectiepagina: oude proxy-fout niet meenemen (anders blijft vinkje aan
+    // zonder gefilterd raster tot de klant het handmatig uitzet/aanzet).
+    var pathKey = location.pathname + location.search;
+    if (pathKey !== lastFilterPath) {
+      lastFilterPath = pathKey;
+      clearProxyDown();
+      collectionPage = 1;
+      filterKey = "";
+    }
     rememberGrid();
     var vehicle = activeVehicle();
     if (!vehicle) {
@@ -903,7 +915,11 @@
       var currentGrid = document.getElementById("product-grid");
       if (!proxyDown() && currentGrid && currentGrid.getAttribute("data-mxg") === "1") restoreGrid();
       else document.documentElement.classList.remove("mxg-hold");
-      if (proxyDown() || fitmentByHandle[handle] === true) return;
+      if (proxyDown()) {
+        if (filterIsOn()) showFilterError();
+        return;
+      }
+      if (fitmentByHandle[handle] === true) return;
     }
     var key = vehicle.id + "|" + collectionPage + "|" + location.pathname + location.search;
     var grid = document.getElementById("product-grid");

@@ -224,6 +224,96 @@ def test_fitment_index_hides_pos_clones_and_keeps_universals() -> None:
         index.close()
 
 
+def test_normalize_admin_product_skips_drafts_and_reads_variants() -> None:
+    from modules.motox_garage.collection import normalize_admin_product
+
+    raw = {
+        "id": "gid://shopify/Product/3063892",
+        "handle": "3063892",
+        "title": "AFAM Kettingkit",
+        "vendor": "AFAM",
+        "productType": "Kettingkit",
+        "tags": ["ATV"],
+        "status": "ACTIVE",
+        "featuredImage": {"url": "https://cdn.shopify.com/kit.jpg"},
+        "variants": {
+            "nodes": [
+                {"availableForSale": False, "price": "10.00"},
+                {"availableForSale": True, "price": "166.15"},
+            ]
+        },
+    }
+    item = normalize_admin_product(raw)
+    assert item is not None
+    assert item["id"] == 3063892
+    assert item["available"] is True
+    assert item["price"] == "166.15"
+    assert item["image"].startswith("https://")
+    assert normalize_admin_product({**raw, "status": "DRAFT"}) is None
+
+
+def test_fetch_collection_products_prefers_admin_token(monkeypatch) -> None:
+    from modules.motox_garage import collection as collection_mod
+
+    calls: list[str] = []
+
+    def fake_admin(domain, handle, token, api_version="2024-10"):
+        calls.append(f"admin:{domain}:{handle}:{token}:{api_version}")
+        return [{"id": 1, "handle": "a"}]
+
+    def fake_page(domain, handle, page):
+        calls.append(f"storefront:{page}")
+        return 0, []
+
+    monkeypatch.setattr(collection_mod, "fetch_collection_products_admin", fake_admin)
+    monkeypatch.setattr(collection_mod, "_collection_page", fake_page)
+    products = collection_mod.fetch_collection_products(
+        "ktm-shop-nederland.myshopify.com",
+        "atv-kettingkit",
+        token="secret",
+        api_version="2024-10",
+    )
+    assert products == [{"id": 1, "handle": "a"}]
+    assert calls == ["admin:ktm-shop-nederland.myshopify.com:atv-kettingkit:secret:2024-10"]
+
+
+def test_fetch_collection_products_falls_back_when_admin_fails(monkeypatch) -> None:
+    from modules.motox_garage import collection as collection_mod
+
+    def fake_admin(domain, handle, token, api_version="2024-10"):
+        raise collection_mod.CollectionFetchError("fetch_failed")
+
+    def fake_page(domain, handle, page):
+        return 1, [{"id": 9, "handle": "ok"}]
+
+    monkeypatch.setattr(collection_mod, "fetch_collection_products_admin", fake_admin)
+    monkeypatch.setattr(collection_mod, "_collection_page", fake_page)
+    products = collection_mod.fetch_collection_products(
+        "ktm-shop-nederland.myshopify.com",
+        "atv-kettingkit",
+        token="secret",
+    )
+    assert products == [{"id": 9, "handle": "ok"}]
+
+
+def test_fetch_collection_products_stops_after_short_storefront_page(monkeypatch) -> None:
+    from modules.motox_garage import collection as collection_mod
+
+    pages: list[int] = []
+
+    def fake_page(domain, handle, page):
+        pages.append(page)
+        return 12, [{"id": page, "handle": str(page)}]
+
+    monkeypatch.setattr(collection_mod, "_collection_page", fake_page)
+    products = collection_mod.fetch_collection_products(
+        "ktm-shop-nederland.myshopify.com",
+        "atv-kettingkit",
+    )
+    assert pages == [1]
+    assert [item["id"] for item in products] == [1]
+
+
 def test_collection_filter_pages_and_keeps_vendor_filter() -> None:
     import tempfile
 

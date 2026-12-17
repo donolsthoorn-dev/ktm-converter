@@ -1,0 +1,13 @@
+{%- comment -%}
+  Bihr/ETA-datum. Verberg als er geen ETA is of als er lokale/POS-voorraad is
+  (inventory_quantity > 0) — zelfde regel als KTM.
+{%- endcomment -%}
+<div
+  class="product-variant-inventory-policy-eta-date"
+  style="{% if product.selected_or_first_available_variant.metafields.global.inventory_policy_eta_date == blank or product.selected_or_first_available_variant.inventory_quantity > 0 %}display:none{% endif %}"
+>
+  <strong>Let op!</strong> Dit product is pas leverbaar vanaf
+  <span class="eta-date">
+    {{- product.selected_or_first_available_variant.metafields.global.inventory_policy_eta_date | date: '%d-%m-%Y' -}}
+  </span>
+</div>

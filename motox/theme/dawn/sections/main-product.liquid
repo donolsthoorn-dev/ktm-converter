@@ -13,6 +13,7 @@
   data-product-id="{{ product.id }}"
   data-update-url="true"
   data-url="{{ product.url }}"
+  data-inventory-quantity="{{ product.selected_or_first_available_variant.inventory_quantity }}"
   {% if show_frame_sizes %}
     data-frame-sizes-src="{{ 'ktm-frame-sizes-2025.jpg' | asset_url }}"
   {% endif %}
@@ -95,6 +96,7 @@
           class="product__info-container{% if section.settings.enable_sticky_info %} product__column-sticky{% endif %}"
         >
           {%- assign product_form_id = 'product-form-' | append: section.id -%}
+          {%- assign motox_eta_rendered = false -%}
 
           {%- for block in section.blocks -%}
             {%- case block.type -%}
@@ -264,7 +266,15 @@
                   </table>
                 </div>
               {%- when 'custom_liquid' -%}
-                {{ block.settings.custom_liquid }}
+                {%- comment -%}
+                  ETA custom_liquid uit de theme editor → canonieke snippet met hide bij POS-qty > 0.
+                {%- endcomment -%}
+                {%- if block.settings.custom_liquid contains 'product-variant-inventory-policy-eta-date' -%}
+                  {% render 'product-eta-date' %}
+                  {%- assign motox_eta_rendered = true -%}
+                {%- else -%}
+                  {{ block.settings.custom_liquid }}
+                {%- endif -%}
               {%- when 'collapsible_tab' -%}
                 {%- liquid
                   assign motox_tab = ''
@@ -732,6 +742,9 @@
                 {% render 'icon-with-text', block: block %}
             {%- endcase -%}
           {%- endfor -%}
+          {%- unless motox_eta_rendered -%}
+            {% render 'product-eta-date' %}
+          {%- endunless -%}
           <a href="{{ product.url }}" class="link product__view-details animate-arrow">
             {{ 'products.product.view_full_details' | t }}
             {% render 'icon-arrow' %}
