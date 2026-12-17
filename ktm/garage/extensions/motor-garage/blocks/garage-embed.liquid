@@ -58,13 +58,12 @@
     var at = path.indexOf("collections");
     var handle = at >= 0 ? decodeURIComponent(path[at + 1] || "") : "";
     if (!handle) return;
-    try {
-      var downAt = Number(sessionStorage.getItem("mxg-proxy-retry") || "0");
-      if (downAt && Date.now() - downAt < 45000) return;
-    } catch (err) {}
     document.documentElement.classList.add("mxg-hold");
     setTimeout(function () {
-      document.documentElement.classList.remove("mxg-hold");
+      // Alleen loslaten als garage.js het raster nog niet heeft overgenomen.
+      if (!document.querySelector("#product-grid[data-mxg='1']")) {
+        document.documentElement.classList.remove("mxg-hold");
+      }
     }, 1200);
     /* Harde failsafe: hold mag nooit blijven hangen. */
     setTimeout(function () {
@@ -90,6 +89,7 @@
     var timer = setTimeout(function () {
       ctrl.abort();
     }, 20000);
+    // Geen mxg-proxy-retry hier: een mislukte prefetch mag garage.js niet 45s blokkeren.
     window.__mxgPrefetch = {
       key: key,
       promise: fetch("/apps/garage/collection?" + next.toString(), {
@@ -98,15 +98,11 @@
       }).then(
         function (response) {
           clearTimeout(timer);
-          if (!response.ok) {
-            try { sessionStorage.setItem("mxg-proxy-retry", String(Date.now())); } catch (err) {}
-            document.documentElement.classList.remove("mxg-hold");
-          }
+          if (!response.ok) document.documentElement.classList.remove("mxg-hold");
           return response;
         },
         function (err) {
           clearTimeout(timer);
-          try { sessionStorage.setItem("mxg-proxy-retry", String(Date.now())); } catch (e) {}
           document.documentElement.classList.remove("mxg-hold");
           throw err;
         }
