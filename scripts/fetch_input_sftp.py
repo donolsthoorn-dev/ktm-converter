@@ -129,6 +129,8 @@ def _connect_sftp():
 
     client = paramiko.SSHClient()
     client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    # Lange PIM-zips (meerdere GB): ruimere banner/auth timeouts.
+    timeout_sec = float(_env("KTM_FTP_TIMEOUT_SEC", "120") or "120")
     client.connect(
         hostname=host,
         port=port,
@@ -137,8 +139,86 @@ def _connect_sftp():
         pkey=pkey,
         allow_agent=False,
         look_for_keys=False,
+        timeout=timeout_sec,
+        banner_timeout=timeout_sec,
+        auth_timeout=timeout_sec,
     )
+    transport = client.get_transport()
+    if transport is not None:
+        # Houd idle SSH-sessie levend tijdens grote downloads.
+        transport.set_keepalive(30)
     return client, client.open_sftp()
+
+
+def _close_sftp_quietly(client, sftp) -> None:
+    try:
+        sftp.close()
+    except Exception:
+        pass
+    try:
+        client.close()
+    except Exception:
+        pass
+
+
+def _download_sftp_file_with_resume(
+    client,
+    sftp,
+    rpath: str,
+    dest: Path,
+    expected_size: int = 0,
+):
+    """Download via SFTP met resume + reconnect (grote PIM-zips vallen anders af).
+
+    Gebruikt geen prefetch-threads: die crashen hard bij connection drop.
+    Returns (client, sftp) — mogelijk opnieuw verbonden na retries.
+    """
+    import paramiko
+
+    retries = int(_env("KTM_FTP_RETRIES", "8") or "8")
+    sleep_sec = float(_env("KTM_FTP_RETRY_SLEEP_SEC", "5") or "5")
+    blocksize = int(_env("KTM_FTP_BLOCKSIZE", "1048576") or "1048576")
+    attempt = 0
+    while True:
+        attempt += 1
+        # Alleen echte partials hervatten; complete/corrupte locals opnieuw.
+        offset = dest.stat().st_size if dest.exists() else 0
+        if expected_size > 0 and 0 < offset < expected_size:
+            pass
+        else:
+            if dest.exists():
+                dest.unlink(missing_ok=True)
+            offset = 0
+        mode = "ab" if offset > 0 else "wb"
+        try:
+            with sftp.open(rpath, "rb") as rf:
+                if offset > 0:
+                    rf.seek(offset)
+                with open(dest, mode) as lf:
+                    while True:
+                        chunk = rf.read(blocksize)
+                        if not chunk:
+                            break
+                        lf.write(chunk)
+            final = dest.stat().st_size if dest.exists() else 0
+            if expected_size > 0 and final != expected_size:
+                raise OSError(
+                    f"Incomplete download: {final}/{expected_size} bytes for {rpath}"
+                )
+            return client, sftp
+        except (paramiko.SSHException, EOFError, OSError, socket.timeout, TimeoutError) as e:
+            if attempt > retries:
+                raise RuntimeError(
+                    f"Download SFTP-fout na {retries} retries: {rpath}: {e}"
+                ) from e
+            print(
+                f"Waarschuwing: SFTP-download onderbroken voor {rpath} "
+                f"(attempt {attempt}/{retries}, resume vanaf {offset} bytes): {e}",
+                file=sys.stderr,
+            )
+            time.sleep(sleep_sec)
+            _close_sftp_quietly(client, sftp)
+            client, sftp = _connect_sftp()
 
 
 def _connect_ftp(use_tls: bool):
@@ -356,14 +436,15 @@ def _should_take(name: str, pattern: str | None) -> bool:
 
 
 def _download_tree_sftp(
+    client,
     sftp,
     remote_dir: str,
     local_dir: Path,
     pattern: str | None,
     recursive: bool,
     dry_run: bool,
-) -> tuple[int, int]:
-    """Returns (files_copied, bytes_total)."""
+) -> tuple[int, int, Any, Any]:
+    """Returns (files_copied, bytes_total, client, sftp)."""
     rd = _norm_remote(remote_dir)
     local_dir.mkdir(parents=True, exist_ok=True)
     n_files = 0
@@ -375,7 +456,8 @@ def _download_tree_sftp(
         rpath = _join_remote(rd, name)
         if stat.S_ISDIR(attr.st_mode):
             if recursive:
-                sub = _download_tree_sftp(
+                sub_n, sub_b, client, sftp = _download_tree_sftp(
+                    client,
                     sftp,
                     rpath,
                     local_dir / name,
@@ -383,32 +465,35 @@ def _download_tree_sftp(
                     recursive,
                     dry_run,
                 )
-                n_files += sub[0]
-                n_bytes += sub[1]
+                n_files += sub_n
+                n_bytes += sub_b
             continue
         if not _should_take(name, pattern):
             continue
         dest = local_dir / name
         if _skip_if_exists(dest):
             continue
-        size = getattr(attr, "st_size", 0) or 0
+        size = int(getattr(attr, "st_size", 0) or 0)
         if dry_run:
             print(f"[dry-run] zou ophalen: {rpath} -> {dest} ({size} bytes)")
         else:
             print(f"Ophalen: {rpath} -> {dest}")
-            sftp.get(rpath, str(dest))
+            client, sftp = _download_sftp_file_with_resume(
+                client, sftp, rpath, dest, expected_size=size
+            )
             n_bytes += size
         n_files += 1
-    return n_files, n_bytes
+    return n_files, n_bytes, client, sftp
 
 
 def _download_named_sftp(
+    client,
     sftp,
     remote_dir: str,
     local_dir: Path,
     names: list[str],
     dry_run: bool,
-) -> tuple[int, int]:
+) -> tuple[int, int, Any, Any]:
     """Download exacte bestandsnamen onder remote_dir (geen wildcards)."""
     rd = _norm_remote(remote_dir)
     local_dir.mkdir(parents=True, exist_ok=True)
@@ -432,10 +517,12 @@ def _download_named_sftp(
             print(f"[dry-run] zou ophalen: {rpath} -> {dest} ({size} bytes)")
         else:
             print(f"Ophalen: {rpath} -> {dest}")
-            sftp.get(rpath, str(dest))
+            client, sftp = _download_sftp_file_with_resume(
+                client, sftp, rpath, dest, expected_size=size
+            )
             n_bytes += size
         n_files += 1
-    return n_files, n_bytes
+    return n_files, n_bytes, client, sftp
 
 
 def main() -> int:
@@ -505,11 +592,12 @@ def main() -> int:
                 _list_remote_sftp(sftp, remote_dir)
                 return 0
             if file_list:
-                n_files, n_bytes = _download_named_sftp(
-                    sftp, remote_dir, local_dir, file_list, args.dry_run
+                n_files, n_bytes, client, sftp = _download_named_sftp(
+                    client, sftp, remote_dir, local_dir, file_list, args.dry_run
                 )
             else:
-                n_files, n_bytes = _download_tree_sftp(
+                n_files, n_bytes, client, sftp = _download_tree_sftp(
+                    client,
                     sftp,
                     remote_dir,
                     local_dir,
@@ -518,8 +606,7 @@ def main() -> int:
                     args.dry_run,
                 )
         finally:
-            sftp.close()
-            client.close()
+            _close_sftp_quietly(client, sftp)
     else:
         use_tls = protocol == "ftps"
         ftp = _connect_ftp(use_tls=use_tls)
