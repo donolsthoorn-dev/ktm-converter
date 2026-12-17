@@ -85,15 +85,14 @@ def main() -> int:
     access = (os.environ.get("SHOPIFY_MOTOX_ACCESS_TOKEN") or "").strip()
     api_version = (os.environ.get("SHOPIFY_MOTOX_ADMIN_API_VERSION") or "2024-10").strip()
     if token:
+        # Alleen Motox-keys: SHOPIFY_ACCESS_TOKEN bestaat elders al en weigert upsert (400).
         _upsert_vercel_env(
             token,
             {
                 "SHOPIFY_MOTOX_SHOP_DOMAIN": shop,
                 "SHOPIFY_SHOP_DOMAIN": shop,
                 "SHOPIFY_MOTOX_ACCESS_TOKEN": access,
-                "SHOPIFY_ACCESS_TOKEN": access,
                 "SHOPIFY_MOTOX_ADMIN_API_VERSION": api_version,
-                "SHOPIFY_ADMIN_API_VERSION": api_version,
             },
         )
     link = [
