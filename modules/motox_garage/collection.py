@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
+import time
 from typing import Callable
 
 import requests
@@ -11,8 +11,30 @@ from modules.motox_garage.fitment_index import FitmentIndex
 
 PER_PAGE = 72
 _MAX_PAGES = 200
-_PAGE_WORKERS = 6
 _YMM_CACHE: dict[int, str] = {}
+_RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
+_ADMIN_COLLECTION_QUERY = """
+query MotoxGarageCollection($handle: String!, $cursor: String) {
+  collectionByHandle(handle: $handle) {
+    products(first: 250, after: $cursor) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        id
+        handle
+        title
+        vendor
+        productType
+        tags
+        status
+        featuredImage { url }
+        variants(first: 100) {
+          nodes { availableForSale price }
+        }
+      }
+    }
+  }
+}
+"""
 
 
 class CollectionFetchError(Exception):
@@ -64,50 +86,196 @@ def normalize_storefront_product(raw: object) -> dict | None:
     }
 
 
+def normalize_admin_product(raw: object) -> dict | None:
+    if not isinstance(raw, dict):
+        return None
+    if str(raw.get("status") or "").upper() not in {"", "ACTIVE"}:
+        return None
+    gid = str(raw.get("id") or "")
+    product_id = gid.rsplit("/", 1)[-1]
+    if not product_id.isdigit():
+        return None
+    handle = str(raw.get("handle") or "").strip()
+    if not handle:
+        return None
+    variants = ((raw.get("variants") or {}).get("nodes")) if isinstance(raw.get("variants"), dict) else []
+    if not isinstance(variants, list):
+        variants = []
+    available = False
+    price = ""
+    for variant in variants:
+        if not isinstance(variant, dict):
+            continue
+        if variant.get("availableForSale"):
+            available = True
+            price = str(variant.get("price") or "")
+            break
+    if not price and variants and isinstance(variants[0], dict):
+        price = str(variants[0].get("price") or "")
+    image = ""
+    featured = raw.get("featuredImage") if isinstance(raw.get("featuredImage"), dict) else {}
+    if featured:
+        image = str(featured.get("url") or "")
+    tags = raw.get("tags") or []
+    if not isinstance(tags, list):
+        tags = []
+    return {
+        "id": int(product_id),
+        "handle": handle,
+        "title": str(raw.get("title") or ""),
+        "vendor": str(raw.get("vendor") or ""),
+        "productType": str(raw.get("productType") or ""),
+        "tags": [str(tag) for tag in tags],
+        "price": price,
+        "available": available,
+        "image": image if image.startswith("https://") else "",
+        "url": "/products/" + handle,
+    }
+
+
+def _retry_after_seconds(response: requests.Response, attempt: int) -> float:
+    raw = (response.headers.get("Retry-After") or "").strip()
+    if raw.isdigit():
+        return min(30.0, float(raw))
+    return min(30.0, 0.6 * (2**attempt))
+
+
 def _collection_page(domain: str, handle: str, page: int) -> tuple[int, list[dict]]:
     url = f"https://{domain}/collections/{handle}/products.json?limit=250&page={page}"
     request_headers = {"Accept": "application/json", "User-Agent": "MotoxGarage/1"}
-    try:
-        response = requests.get(url, timeout=30, headers=request_headers)
-    except requests.RequestException as exc:
-        raise CollectionFetchError("fetch_failed") from exc
-    if response.status_code == 404:
-        if page == 1:
+    last_error: Exception | None = None
+    for attempt in range(5):
+        try:
+            response = requests.get(
+                url,
+                timeout=30,
+                headers=request_headers,
+                proxies={"http": None, "https": None},
+            )
+        except requests.RequestException as exc:
+            last_error = exc
+            time.sleep(min(30.0, 0.6 * (2**attempt)))
+            continue
+        if response.status_code == 404:
+            if page == 1:
+                raise CollectionFetchError("not_found")
+            return 0, []
+        if response.status_code in _RETRY_STATUSES:
+            time.sleep(_retry_after_seconds(response, attempt))
+            last_error = CollectionFetchError("fetch_failed")
+            continue
+        if response.status_code != 200:
+            raise CollectionFetchError("fetch_failed")
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise CollectionFetchError("fetch_failed") from exc
+        batch = payload.get("products") if isinstance(payload, dict) else None
+        if not isinstance(batch, list) or not batch:
+            return 0, []
+        items = []
+        for raw in batch:
+            item = normalize_storefront_product(raw)
+            if item:
+                items.append(item)
+        return len(batch), items
+    if last_error is not None:
+        raise CollectionFetchError("fetch_failed") from last_error
+    raise CollectionFetchError("fetch_failed")
+
+
+def fetch_collection_products_admin(
+    shop_domain: str,
+    handle: str,
+    token: str,
+    api_version: str = "2024-10",
+) -> list[dict]:
+    domain = shop_domain.strip().removeprefix("https://").removeprefix("http://").strip("/")
+    token = token.strip()
+    if not domain or not token:
+        raise CollectionFetchError("shop_missing")
+    version = (api_version or "2024-10").strip()
+    url = f"https://{domain}/admin/api/{version}/graphql.json"
+    headers = {"X-Shopify-Access-Token": token, "Content-Type": "application/json"}
+    products: list[dict] = []
+    cursor: str | None = None
+    for _ in range(_MAX_PAGES):
+        payload = None
+        for attempt in range(5):
+            try:
+                response = requests.post(
+                    url,
+                    json={
+                        "query": _ADMIN_COLLECTION_QUERY,
+                        "variables": {"handle": handle, "cursor": cursor},
+                    },
+                    headers=headers,
+                    timeout=30,
+                    proxies={"http": None, "https": None},
+                )
+            except requests.RequestException as exc:
+                time.sleep(min(30.0, 0.6 * (2**attempt)))
+                if attempt == 4:
+                    raise CollectionFetchError("fetch_failed") from exc
+                continue
+            if response.status_code in _RETRY_STATUSES:
+                time.sleep(_retry_after_seconds(response, attempt))
+                continue
+            if response.status_code != 200:
+                raise CollectionFetchError("fetch_failed")
+            try:
+                payload = response.json()
+            except ValueError as exc:
+                raise CollectionFetchError("fetch_failed") from exc
+            break
+        if not isinstance(payload, dict):
+            raise CollectionFetchError("fetch_failed")
+        if payload.get("errors"):
+            raise CollectionFetchError("fetch_failed")
+        collection = ((payload.get("data") or {}).get("collectionByHandle")) or None
+        if collection is None:
             raise CollectionFetchError("not_found")
-        return 0, []
-    if response.status_code != 200:
-        raise CollectionFetchError("fetch_failed")
-    try:
-        payload = response.json()
-    except ValueError as exc:
-        raise CollectionFetchError("fetch_failed") from exc
-    batch = payload.get("products") if isinstance(payload, dict) else None
-    if not isinstance(batch, list) or not batch:
-        return 0, []
-    items = []
-    for raw in batch:
-        item = normalize_storefront_product(raw)
-        if item:
-            items.append(item)
-    return len(batch), items
+        page = collection.get("products") if isinstance(collection, dict) else None
+        if not isinstance(page, dict):
+            break
+        for raw in page.get("nodes") or []:
+            item = normalize_admin_product(raw)
+            if item:
+                products.append(item)
+        info = page.get("pageInfo") if isinstance(page.get("pageInfo"), dict) else {}
+        if not info.get("hasNextPage"):
+            break
+        cursor = str(info.get("endCursor") or "") or None
+        if not cursor:
+            break
+    return products
 
 
-def fetch_collection_products(shop_domain: str, handle: str) -> list[dict]:
+def fetch_collection_products(
+    shop_domain: str,
+    handle: str,
+    *,
+    token: str = "",
+    api_version: str = "2024-10",
+) -> list[dict]:
     domain = shop_domain.strip().removeprefix("https://").removeprefix("http://").strip("/")
     if not domain:
         raise CollectionFetchError("shop_missing")
+    if token.strip():
+        try:
+            return fetch_collection_products_admin(domain, handle, token, api_version)
+        except CollectionFetchError as exc:
+            # Admin kan ontbreken of rate-limiten; storefront blijft noodpad.
+            if str(exc) == "not_found":
+                raise
     products: list[dict] = []
     page = 1
     while page <= _MAX_PAGES:
-        span = min(_PAGE_WORKERS, _MAX_PAGES - page + 1)
-        pages = list(range(page, page + span))
-        with ThreadPoolExecutor(max_workers=span) as pool:
-            batches = list(pool.map(lambda number: _collection_page(domain, handle, number), pages))
-        for count, items in batches:
-            products.extend(items)
-            if count < 250:
-                return products
-        page += span
+        count, items = _collection_page(domain, handle, page)
+        products.extend(items)
+        if count < 250:
+            return products
+        page += 1
     return products
 
 
@@ -151,6 +319,7 @@ def attach_ymm_summaries(
                 json={"query": query, "variables": {"ids": [f"gid://shopify/Product/{pid}" for pid in chunk]}},
                 headers={"X-Shopify-Access-Token": token, "Content-Type": "application/json"},
                 timeout=30,
+                proxies={"http": None, "https": None},
             )
             payload = response.json()
         except (requests.RequestException, ValueError):

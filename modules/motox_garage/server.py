@@ -72,7 +72,11 @@ def config_from_env() -> Config:
         allow_unsigned=allow_unsigned,
         shop_domain=shop,
         token=token,
-        read_token=(os.environ.get("SHOPIFY_ACCESS_TOKEN") or "").strip(),
+        read_token=(
+            os.environ.get("SHOPIFY_MOTOX_ACCESS_TOKEN")
+            or os.environ.get("SHOPIFY_ACCESS_TOKEN")
+            or ""
+        ).strip(),
         api_version=(
             os.environ.get("SHOPIFY_MOTOX_ADMIN_API_VERSION")
             or os.environ.get("SHOPIFY_ADMIN_API_VERSION")
@@ -219,7 +223,12 @@ class GarageApp:
             if cached is not None:
                 return cached
         try:
-            products = fetch_collection_products(self.config.shop_domain, handle)
+            products = fetch_collection_products(
+                self.config.shop_domain,
+                handle,
+                token=self.config.read_token,
+                api_version=self.config.api_version,
+            )
             self._collections[handle] = (time.time(), products)
             return products
         finally:
