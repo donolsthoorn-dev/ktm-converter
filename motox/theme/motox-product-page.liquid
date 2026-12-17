@@ -872,10 +872,14 @@
         submit &&
         (submit.hasAttribute("disabled") || submit.getAttribute("aria-disabled") === "true")
       );
+      var inventoryQty = parseInt(root.getAttribute("data-inventory-quantity") || "", 10);
+      var hasLocalStock = Number.isFinite(inventoryQty) && inventoryQty > 0;
       var etaBox = root.querySelector(".product-variant-inventory-policy-eta-date");
       var etaText = etaBox ? (etaBox.querySelector(".eta-date") || {}).textContent || "" : "";
       etaText = etaText.trim();
       var etaOn = !!(etaBox && getComputedStyle(etaBox).display !== "none" && etaText);
+      // POS/lokale voorraad wint: geen Bihr-ETA tonen zolang qty > 0
+      if (hasLocalStock) etaOn = false;
       if (etaOn || !soldOut) {
         var stock = document.createElement("div");
         stock.className = "motox-stock " + (etaOn ? "motox-stock--eta" : "motox-stock--in");
@@ -890,7 +894,9 @@
             : '<span class="motox-stock__detail">Snel beschikbaar</span>');
         priceRow.appendChild(stock);
       }
-      if (etaBox) etaBox.hidden = true;
+      root.querySelectorAll(".product-variant-inventory-policy-eta-date").forEach(function (el) {
+        el.hidden = true;
+      });
     }
 
     var buttonsHost = root.querySelector(".product-form__buttons");
